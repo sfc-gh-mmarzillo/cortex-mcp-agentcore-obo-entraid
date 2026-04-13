@@ -454,15 +454,16 @@ CREATE OR REPLACE SECURITY INTEGRATION <AGENT>_OBO_ENTRA
     EXTERNAL_OAUTH_TYPE = AZURE
     EXTERNAL_OAUTH_ISSUER = 'https://sts.windows.net/<TENANT_ID>/'
     EXTERNAL_OAUTH_JWS_KEYS_URL = 'https://login.microsoftonline.com/<TENANT_ID>/discovery/v2.0/keys'
-    EXTERNAL_OAUTH_AUDIENCE_LIST = ('api://<RESOURCE_APP_ID>')
-    EXTERNAL_OAUTH_TOKEN_USER_MAPPING_CLAIM = 'upn'
+    EXTERNAL_OAUTH_AUDIENCE_LIST = ('<RESOURCE_APP_ID>', 'api://<RESOURCE_APP_ID>')
+    EXTERNAL_OAUTH_TOKEN_USER_MAPPING_CLAIM = ['upn', 'sub']
     EXTERNAL_OAUTH_SNOWFLAKE_USER_MAPPING_ATTRIBUTE = 'login_name'
     EXTERNAL_OAUTH_ANY_ROLE_MODE = 'ENABLE';
 ```
 
 **Important notes:**
 - The issuer URL uses `sts.windows.net` (v1.0 format) because Token B from OBO is always v1.0
-- `upn` claim maps to the Snowflake user's `LOGIN_NAME` — this is how per-user identity is preserved
+- The audience list includes both the raw app ID and the `api://` URI for robustness — Token B's `aud` claim may use either format depending on Entra ID configuration
+- The token user mapping claim uses `['upn', 'sub']` — `upn` is primary for OBO (maps to LOGIN_NAME), with `sub` as a fallback
 - Only **one** External OAuth integration per Azure tenant per Snowflake account is allowed. If one already exists, modify it to include the additional audience.
 
 Verify the integration:
@@ -647,30 +648,9 @@ aws lambda add-permission \
 
 ### Step 7: Create AgentCore Gateway
 
-```bash
-aws bedrock-agentcore-control create-gateway \
-  --name "<AGENT>-obo-gateway" \
-  --description "OBO Gateway for Snowflake Cortex Agent with per-user RBAC" \
-  --role-arn "<GATEWAY_IAM_ROLE_ARN>" \
-  --protocol-type MCP \
-  --authorizer-type CUSTOM_JWT \
-  --authorizer-configuration '{
-    "customJWTAuthorizer": {
-      "discoveryUrl": "https://login.microsoftonline.com/<TENANT_ID>/v2.0/.well-known/openid-configuration",
-      "allowedAudience": ["<MIDDLE_TIER_APP_ID>", "api://<MIDDLE_TIER_APP_ID>"],
-      "allowedClients": ["<FRONTEND_APP_ID>"]
-    }
-  }' \
-  --region <AWS_REGION>
-```
+#### 7.1: Create Gateway IAM Role
 
-Save: `<GATEWAY_ID>` from the output
-
-**Note on CUSTOM_JWT and Entra ID**: The `allowedAudience` should include the Middle-Tier App ID (Token A's audience). The `allowedClients` should include the Frontend Client App ID (the `azp` claim in Token A). See the Known Limitations section regarding potential `insufficient_scope` errors with Entra ID tokens.
-
-#### 7.1: Create Gateway IAM Role (if not already created)
-
-The gateway role needs permissions for AgentCore and Lambda invocation:
+The gateway role must be created **before** the gateway. It needs permissions for AgentCore and Lambda invocation:
 
 ```bash
 aws iam create-role \
@@ -701,6 +681,41 @@ aws iam put-role-policy \
   }'
 ```
 
+Save: `<GATEWAY_IAM_ROLE_ARN>` from the `create-role` output (the `Role.Arn` field)
+
+#### 7.2: Create the Gateway
+
+```bash
+aws bedrock-agentcore-control create-gateway \
+  --name "<AGENT>-obo-gateway" \
+  --description "OBO Gateway for Snowflake Cortex Agent with per-user RBAC" \
+  --role-arn "<GATEWAY_IAM_ROLE_ARN>" \
+  --protocol-type MCP \
+  --authorizer-type CUSTOM_JWT \
+  --authorizer-configuration '{
+    "customJWTAuthorizer": {
+      "discoveryUrl": "https://login.microsoftonline.com/<TENANT_ID>/v2.0/.well-known/openid-configuration",
+      "allowedAudience": ["<MIDDLE_TIER_APP_ID>", "api://<MIDDLE_TIER_APP_ID>"],
+      "allowedClients": ["<FRONTEND_APP_ID>"]
+    }
+  }' \
+  --region <AWS_REGION>
+```
+
+Save: `<GATEWAY_ID>` from the output
+
+**Note on `allowedClients`**: The `allowedClients` array must include the `azp` (authorized party) claim from Token A. This is the app ID of the client that acquired the token:
+- For production: use `<FRONTEND_APP_ID>`
+- For testing with Azure CLI (`az`): add the Azure CLI well-known app ID `04b07795-8ddb-461a-bbee-02f9e1bf7b46`
+- Optionally include the Middle-Tier App ID `<MIDDLE_TIER_APP_ID>` if it may also act as a client
+
+Example with multiple clients for testing:
+```json
+"allowedClients": ["<FRONTEND_APP_ID>", "04b07795-8ddb-461a-bbee-02f9e1bf7b46"]
+```
+
+**Note on CUSTOM_JWT and Entra ID**: The `allowedAudience` should include the Middle-Tier App ID (Token A's audience). See the Known Limitations section regarding potential `insufficient_scope` errors with Entra ID tokens.
+
 Wait for gateway to be READY:
 ```bash
 aws bedrock-agentcore-control get-gateway \
@@ -724,11 +739,23 @@ aws bedrock-agentcore-control create-gateway-target \
       "lambdaTarget": {
         "lambdaArn": "<LAMBDA_ARN>"
       },
-      "openApiSchema": {
-        "inlinePayload": "{\"openapi\":\"3.0.0\",\"info\":{\"title\":\"Snowflake OBO MCP\",\"version\":\"1.0\"},\"paths\":{}}"
-      },
       "toolSchema": {
-        "inlinePayload": "[{\"name\":\"<tool-name>\",\"description\":\"<tool-description>\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The query or request\"}},\"required\":[\"query\"]}}]"
+        "inlinePayload": [
+          {
+            "name": "<AGENT>",
+            "description": "Cortex Agent exposed via MCP with OBO per-user auth",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "The query or request to send to the agent"
+                }
+              },
+              "required": ["query"]
+            }
+          }
+        ]
       }
     }
   }' \
@@ -740,7 +767,7 @@ aws bedrock-agentcore-control create-gateway-target \
 
 Save: `<TARGET_ID>` from the output
 
-> **Note**: Lambda targets only support `GATEWAY_IAM_ROLE` credential provider type (not OAUTH or API_KEY). The tool schema should match the tools exposed by your MCP server.
+> **Note**: Lambda targets only support `GATEWAY_IAM_ROLE` credential provider type (not OAUTH or API_KEY). The `toolSchema.inlinePayload` is a JSON array of tool objects — add additional entries if your MCP server exposes multiple tools (e.g., a Cortex Agent tool and a Cortex Analyst tool).
 
 Wait for target to be READY:
 ```bash

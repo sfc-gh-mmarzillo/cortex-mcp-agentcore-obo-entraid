@@ -18,7 +18,6 @@ import os
 import urllib.request
 import urllib.parse
 import urllib.error
-import ssl
 
 
 # Environment variables (set via Lambda configuration)
@@ -125,21 +124,6 @@ def extract_user_token(event):
         return identity["token"]
 
     raise Exception("No user token found in event. Check gateway authorizer configuration.")
-
-
-def build_mcp_tool_response(tool_name, result_content):
-    """Build an MCP-compliant tool response."""
-    return {
-        "jsonrpc": "2.0",
-        "result": {
-            "content": [
-                {
-                    "type": "text",
-                    "text": json.dumps(result_content) if isinstance(result_content, dict) else str(result_content),
-                }
-            ]
-        },
-    }
 
 
 def handler(event, context):
